@@ -77,3 +77,88 @@ class TestStockReserve(BaseCommon):
         self.env["stock.reservation"].assign_waiting_confirmed_reserve_moves()
         self.assertEqual(reservation_1.state, "assigned")
         self.assertEqual(self.product.virtual_available, 9)
+
+    def test_reservation_count_and_actions(self):
+        """The product and its template count and open their reservations."""
+        reservation = self._create_stock_reservation(6)
+        reservation.reserve()
+        template = self.product.product_tmpl_id
+        self.assertEqual(self.product.reservation_count, 6)
+        self.assertEqual(template.reservation_count, 6)
+
+        action = self.product.action_view_reservations()
+        self.assertEqual(action["domain"], [("product_id", "=", self.product.id)])
+        self.assertEqual(action["context"]["default_product_id"], self.product.id)
+        action = template.action_view_reservations()
+        self.assertEqual(action["domain"], [("product_id", "in", [self.product.id])])
+        self.assertEqual(action["context"]["default_product_id"], self.product.id)
+
+    def test_release_validity_exceeded_of_given_reservations(self):
+        """The cron releases only the given expired reservations."""
+        reservation_1 = self._create_stock_reservation(2)
+        reservation_2 = self._create_stock_reservation(3)
+        (reservation_1 | reservation_2).date_validity = fields.Date.from_string(
+            "2021-01-01"
+        )
+        (reservation_1 | reservation_2).reserve()
+        self.env["stock.reservation"].release_validity_exceeded(ids=reservation_1.ids)
+        self.assertEqual(reservation_1.state, "cancel")
+        self.assertEqual(reservation_2.state, "assigned")
+        self.assertEqual(self.product.virtual_available, 7)
+
+    def test_unlink_releases_the_reservation(self):
+        reservation = self._create_stock_reservation(6)
+        reservation.reserve()
+        self.assertEqual(self.product.virtual_available, 4)
+        reservation.unlink()
+        self.assertEqual(self.product.virtual_available, 10)
+
+    def test_open_move(self):
+        reservation = self._create_stock_reservation(1)
+        action = reservation.open_move()
+        self.assertEqual(action["res_id"], reservation.move_id.id)
+        self.assertEqual(
+            action["views"], [(self.env.ref("stock.view_move_form").id, "form")]
+        )
+
+    def test_quantity_change_reserves_when_stock_allows(self):
+        """A partially available reservation is reserved again on a new quantity."""
+        reservation = self._create_stock_reservation(11)
+        reservation.reserve()
+        self.assertEqual(reservation.state, "partially_available")
+        self.env["stock.quant"].create(
+            {
+                "product_id": self.product.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+                "quantity": 10.0,
+            }
+        )
+        reservation.product_uom_qty = 12
+        self.assertEqual(reservation.state, "assigned")
+        self.assertEqual(self.product.virtual_available, 8)
+
+    def test_default_locations(self):
+        """Defaults follow the given operation type and source location."""
+        reservation_model = self.env["stock.reservation"]
+        defaults = reservation_model.with_context(default_product_qty=5).default_get(
+            ["product_qty", "location_id"]
+        )
+        self.assertNotIn("product_qty", defaults)
+        self.assertTrue(defaults["location_id"])
+        defaults = reservation_model.with_context(
+            default_picking_type_id=self.warehouse.out_type_id.id,
+            default_location_id=self.warehouse.lot_stock_id.id,
+        ).default_get(["location_id"])
+        self.assertEqual(defaults["picking_type_id"], self.warehouse.out_type_id.id)
+        self.assertEqual(defaults["location_id"], self.warehouse.lot_stock_id.id)
+
+    def test_location_from_unknown_reference(self):
+        reservation_model = self.env["stock.reservation"]
+        self.assertFalse(reservation_model.get_location_from_ref("stock.no_such_ref"))
+        self.assertIsNone(
+            reservation_model._get_state_domain_release_reserve("reserve")
+        )
+        self.assertEqual(
+            reservation_model._get_state_domain_release_reserve("release"), "cancel"
+        )
+        self.assertIsNone(reservation_model._get_state_domain_release_reserve("other"))
